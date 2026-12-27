@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>для сашульки</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1b0610}
+canvas{display:block;width:100vw;height:100vh;height:100dvh;touch-action:manipulation}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const WORD = "длясашульки";
+const LAYERS = [[3,.55],[4,.70],[5,.86],[6,1.02],[7,1.18]]; // [лепестков, длина], изнутри наружу
+const DURATION = 7;   // секунды на раскрытие
+const SHADES = 24, NU = 52, NV = 60, PITCH = 0.98;
+
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const body = document.createElement("canvas"), bg2 = body.getContext("2d");
+const small = document.createElement("canvas"), sg = small.getContext("2d");
+let W, H, dpr, cell, cols, rows, zbuf, cbuf, atlas, scale, cx, cy, start = null;
+
+const mix = (a,b,t) => a + (b-a)*t;
+const clamp = (x,a=0,b=1) => Math.max(a, Math.min(b, x));
+const ease = t => t*t*(3-2*t);
+const rgb = (c,a=1) => `rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+const STOPS = [[52,4,22],[125,8,45],[205,22,70],[238,82,112],[255,188,188]];
+function pink(t){
+  const x = clamp(t)*(STOPS.length-1), i = Math.min(x|0, STOPS.length-2), f = x-i;
+  return STOPS[i].map((v,k) => mix(v, STOPS[i+1][k], f));
+}
+
+function resize(){
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = cv.width = Math.round(cv.clientWidth*dpr);
+  H = cv.height = Math.round(cv.clientHeight*dpr);
+  body.width = W; body.height = H;
+  small.width = Math.ceil(W/10); small.height = Math.ceil(H/10);
+  const size = Math.min(W*.92, H*.66);
+  cell = Math.max(5, Math.round(size/84));
+  cols = Math.ceil(W/cell); rows = Math.ceil(H/cell);
+  zbuf = new Float32Array(cols*rows);
+  cbuf = new Int16Array(cols*rows);
+  scale = size/2.75; cx = W/2; cy = H*.50;
+  makeAtlas();
+}
+
+// буквы рисуются один раз, дальше только копируются
+function makeAtlas(){
+  atlas = document.createElement("canvas");
+  atlas.width = cell*WORD.length; atlas.height = cell*SHADES;
+  const a = atlas.getContext("2d");
+  a.font = `bold ${Math.round(cell*1.18)}px monospace`;
+  a.textAlign = "center"; a.textBaseline = "middle";
+  for (let s = 0; s < SHADES; s++){
+    a.fillStyle = rgb(pink(s/(SHADES-1)*.85 + .2));
+    for (let i = 0; i < WORD.length; i++) a.fillText(WORD[i], i*cell+cell/2, s*cell+cell/2);
+  }
+}
+
+function petal(layer, i, u, v, bloom){
+  const [k, len] = LAYERS[layer];
+  const b = ease(clamp(bloom*1.45 - (4-layer)*.11)); // внешние открываются первыми
+  const phi = 2*Math.PI*i/k + layer*.83;
+  const tilt = mix(.10 + layer*.05, .22 + layer*.27, b);
+  const curl = mix(-.55 - (4-layer)*.08, .12 + layer*.13, b);
+  // хребет лепестка: интегрируем угол наклона
+  let r = .03 + layer*.028, y = -layer*.035;
+  const STEP = u*len/8;
+  for (let s = 0; s < 8; s++){
+    const t = (s+.5)/8*u, a = tilt + curl*t*t*1.6;
+    r += Math.sin(a)*STEP; y += Math.cos(a)*STEP;
+  }
+  const half = len*.66*Math.pow(Math.sin(Math.PI*(.06 + u*.80)), .62) * (1 - .10*u*u*u*(1 - v*v*4));
+  const wrap = Math.min(v*half/(r*.55 + len*.34), 1.7);
+  const th = phi + wrap;
+  y += v*v*len*.16*u - len*.10*Math.pow(u,4)*(1 - v*v) + Math.sin(v*7 + i*2.1)*.018*u*u;
+  const rr = r*(1 - .10*v*v*b) + Math.pow(u,6)*len*.09*b;
+  return [rr*Math.cos(th), y, rr*Math.sin(th)];
+}
+
+function view(p, yaw){
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const x = p[0]*c - p[2]*s, z = p[0]*s + p[2]*c, y = p[1] - .36;
+  const cp = Math.cos(PITCH), sp = Math.sin(PITCH);
+  return [x, y*cp - z*sp, y*sp + z*cp]; // z: больше = ближе
+}
+
+function raster(bloom, yaw){
+  zbuf.fill(-1e9); cbuf.fill(-1);
+  const L = [-.45, .65, .61];
+  const grid = new Array((NU+1)*(NV+1));
+  for (let layer = 0; layer < LAYERS.length; layer++){
+    for (let i = 0; i < LAYERS[layer][0]; i++){
+      for (let a = 0; a <= NU; a++)
+        for (let b = 0; b <= NV; b++)
+          grid[a*(NV+1)+b] = view(petal(layer, i, a/NU, b/NV*2-1, bloom), yaw);
+      for (let a = 0; a <= NU; a++){
+        for (let b = 0; b <= NV; b++){
+          const p = grid[a*(NV+1)+b];
+          const pu = grid[(a<NU?a+1:a-1)*(NV+1)+b];
+          const pv = grid[a*(NV+1)+(b<NV?b+1:b-1)];
+          const ax = pu[0]-p[0], ay = pu[1]-p[1], az = pu[2]-p[2];
+          const bx = pv[0]-p[0], by = pv[1]-p[1], bz = pv[2]-p[2];
+          let nx = ay*bz-az*by, ny = az*bx-ax*bz, nz = ax*by-ay*bx;
+          const n = Math.hypot(nx,ny,nz) || 1; nx/=n; ny/=n; nz/=n;
+          if (nz < 0){ nx=-nx; ny=-ny; nz=-nz; }
+          const persp = 1 + p[2]*.10;
+          const x = ((cx + p[0]*scale*persp)/cell)|0;
+          const y = ((cy - p[1]*scale*persp)/cell)|0;
+          if (x<0 || y<0 || x>=cols || y>=rows) continue;
+          const idx = y*cols+x;
+          if (p[2] <= zbuf[idx]) continue;
+          zbuf[idx] = p[2];
+          const u = a/NU, v = b/NV*2-1;
+          const lambert = Math.max(0, nx*L[0] + ny*L[1] + nz*L[2]);
+          const rim = Math.pow(clamp((u-.82)/.18), 1.5)*.42 + Math.pow(Math.abs(v), 8)*.20;
+          // темнее у основания, светлая кромка: так лепестки читаются по отдельности
+          const t = -.12 + lambert*.36 + Math.pow(u,1.7)*.42 + rim*1.1 + (i%2)*.035;
+          cbuf[idx] = Math.round(clamp(t)*(SHADES-1));
+        }
+      }
+    }
+  }
+  const src = cbuf.slice();
+  for (let y = 2; y < rows-2; y++){
+    for (let x = 2; x < cols-2; x++){
+      const k = y*cols+x;
+      if (src[k] < 0) continue;
+      const z = zbuf[k];
+      const over = Math.max(zbuf[k-2*cols], zbuf[k-2], zbuf[k+2], zbuf[k+2*cols]) - z;
+      if (over > .045) cbuf[k] = Math.max(0, src[k] - Math.min(9, 3 + (over*40|0)));
+    }
+  }
+}
+
+const drift = Array.from({length:22}, () => ({x:Math.random(), y:Math.random(),
+  s:.5+Math.random(), p:Math.random()*7}));
+
+function frame(now){
+  if (start === null) start = now;
+  const t = (now - start)/1000;
+  const bloom = clamp((t - .4)/DURATION);
+  raster(bloom, t*.22);
+
+  const bgr = g.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W,H)*.65);
+  bgr.addColorStop(0, "#4a0c24"); bgr.addColorStop(1, "#14040c");
+  g.fillStyle = bgr; g.fillRect(0,0,W,H);
+
+  bg2.clearRect(0,0,W,H);
+  for (let y = 0; y < rows; y++){
+    for (let x = 0; x < cols; x++){
+      const s = cbuf[y*cols+x];
+      if (s < 0) continue;
+      bg2.fillStyle = rgb(pink(s/(SHADES-1)*.68), .94);
+      bg2.fillRect(x*cell, y*cell, cell, cell);
+      bg2.drawImage(atlas, ((x + y*3) % WORD.length)*cell, s*cell, cell, cell,
+                    x*cell, y*cell, cell, cell);
+    }
+  }
+  g.drawImage(body, 0, 0);
+
+  // свечение: уменьшить и растянуть обратно (работает и в iOS)
+  sg.clearRect(0,0,small.width,small.height);
+  sg.drawImage(body, 0, 0, small.width, small.height);
+  g.globalCompositeOperation = "lighter";
+  g.globalAlpha = .28;
+  g.drawImage(small, 0, 0, W, H);
+  g.globalAlpha = 1;
+
+  // тычинки
+  if (bloom > .6){
+    g.fillStyle = `rgba(255,205,90,${(bloom-.6)*2})`;
+    for (let i = 0; i < 14; i++){
+      const a = i*2.4 + t*.22, r = .012*Math.sqrt(i);
+      const p = view([r*Math.cos(a), .40, r*Math.sin(a)], 0);
+      g.beginPath(); g.arc(cx+p[0]*scale, cy-p[1]*scale, cell*.34, 0, 7); g.fill();
+    }
+  }
+  g.globalCompositeOperation = "source-over";
+
+  for (const d of drift){
+    const y = ((d.y + t*.035*d.s) % 1.1)*H - H*.05;
+    const x = d.x*W + Math.sin(t*d.s + d.p)*W*.04;
+    g.save(); g.translate(x,y); g.rotate(t*d.s + d.p);
+    g.fillStyle = `rgba(225,60,105,${.18 + d.s*.2})`;
+    g.beginPath(); g.ellipse(0, 0, 6*dpr*d.s, 3.5*dpr*d.s, 0, 0, 7); g.fill();
+    g.restore();
+  }
+
+  const title = "для сашульки";
+  const shown = title.slice(0, Math.max(0, Math.floor((t-1.5)*5)));
+  g.font = `${Math.round(Math.min(W*.085, H*.05))}px Georgia, serif`;
+  g.textAlign = "center"; g.fillStyle = "#ffd9df";
+  g.fillText(shown + (shown.length < title.length && t > 1.5 ? "|" : ""), cx, H*.12);
+
+  requestAnimationFrame(frame);
+}
+
+addEventListener("resize", resize);
+cv.addEventListener("pointerdown", () => { start = null; }); // тап = заново
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg){ tg.ready(); tg.expand(); }
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
